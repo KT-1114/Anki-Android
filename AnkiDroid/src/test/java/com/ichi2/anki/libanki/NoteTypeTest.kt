@@ -15,6 +15,7 @@
  */
 package com.ichi2.anki.libanki
 
+import android.annotation.SuppressLint
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import anki.notetypes.copy
 import com.ichi2.anki.backend.stripHTML
@@ -27,6 +28,7 @@ import com.ichi2.testutils.JvmTest
 import org.hamcrest.MatcherAssert.assertThat
 import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.endsWith
+import org.hamcrest.Matchers.equalTo
 import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -576,4 +578,128 @@ class NoteTypeTest : JvmTest() {
         val foundNotetype = allNotetypes.find { it.id == noteTypeId }!!
         assertEquals("Notetype in all() should have new name", "${originalName}_renamed", foundNotetype.name)
     }
+
+    /**
+     * BUG: restoreNotetypeToStock does not remap field values to their original ordinals.
+     * Because we swapped the fields before restoring, the data is now reversed in the database.
+     * Expected: "Front Text"
+     * Actual: "Back Text"
+     */
+    @SuppressLint("CheckResult")
+    @Test
+    fun `restoreNotetypeToStock on Basic note prevents field desync`() =
+        runTest {
+            // 1. Add a Basic note
+            val note = addBasicNote("Front Text", "Back Text")
+            val nt = note.notetype
+
+            // 2. Reposition fields
+            val frontField = nt.fields[0]
+            col.notetypes.repositionField(nt, frontField, 1)
+            col.notetypes.update(nt)
+
+            // 3. Check if note is updated properly after repositioning
+            val updatedNote = col.getNote(note.id)
+            assertThat(
+                "Field 0 should contain the Back value",
+                updatedNote.fields[0],
+                equalTo("Back Text"),
+            )
+
+            // 4. Restore the note type
+            val protoId = anki.notetypes.notetypeId { ntid = nt.id }
+            col.notetypes.restoreNotetypeToStock(protoId)
+
+            // 5. Check field mapping
+            val reloadedNote = col.getNote(note.id)
+
+            assertThat(
+                "Field 0 should be restored and contain original Front value",
+                reloadedNote.fields[0],
+                equalTo("Front Text"),
+            )
+
+            assertThat(
+                "Field 1 should be restored and contain original Back value",
+                reloadedNote.fields[1],
+                equalTo("Back Text"),
+            )
+        }
+
+    /**
+     * Bug: Restoring a Basic (and reversed) note type after repositioning deletes sibling cards.
+     * Expected Card Count: 2
+     * Actual Card Count: 1
+     */
+    @SuppressLint("CheckResult")
+    @Test
+    fun `restoreNotetypeToStock should not delete cards or desync fields`() =
+        runTest {
+            // 1. Add a Basic (and reversed) note
+            val note = addBasicAndReversedNote("Front Text", "Back Text")
+            val nt = note.notetype
+
+            assertThat("Should initially have 2 cards", col.cardCount(), equalTo(2))
+
+            // 2. Reposition fields
+            val fields = nt.fields
+            val frontField = fields[0]
+
+            col.notetypes.repositionField(nt, frontField, 1)
+            col.notetypes.update(nt)
+
+            // 3. Restore the note type
+            val protoId = anki.notetypes.notetypeId { ntid = nt.id }
+            col.notetypes.restoreNotetypeToStock(protoId)
+
+            // 4. Check if the note is restored properly
+            // Check Card Count
+            assertThat("Restoring to stock should NOT delete sibling cards", col.cardCount(), equalTo(2))
+
+            // Check Field Mapping
+            val reloadedNote = col.getNote(note.id)
+            assertThat("Field 0 should be restored and contain original Front value", reloadedNote.fields[0], equalTo("Front Text"))
+        }
+
+    /**
+     * BUG: The values of Text and Extra field remain swapped just like the Basic note.
+     * EXPECTED VALUE: "{{c1::Delhi}} is the capital of {{c2::India}}"
+     * ACTUAL VALUE: "ExtraValue"
+     */
+    @SuppressLint("CheckResult")
+    @Test
+    fun `restoreNotetypeToStock on Cloze note retains cloze text mapping`() =
+        runTest {
+            // 1. Add a Cloze note
+            val nt = col.notetypes.byName("Cloze")!!
+            val note = col.newNote(nt)
+            note.setField(0, "{{c1::Delhi}} is the capital of {{c2::India}}")
+            note.setField(1, "ExtraValue")
+            col.addNote(note, col.decks.id("Default"))
+
+            // Verify initial state
+            assertThat("Should initially have 2 cards", col.cardCount(), equalTo(2))
+
+            // 2. Reposition fields
+            val textField = nt.fields[0]
+            col.notetypes.repositionField(nt, textField, 1)
+            col.notetypes.update(nt)
+
+            // 3. Restore the note type
+            val protoId = anki.notetypes.notetypeId { ntid = nt.id }
+            col.notetypes.restoreNotetypeToStock(protoId)
+
+            // 4. Check if the note is restored properly
+
+            // Check Card count
+            assertThat("Restoring Cloze should NOT delete the card", col.cardCount(), equalTo(2))
+
+            // Check Field Mapping
+            val reloadedNote = col.getNote(note.id)
+            assertThat(
+                "Field 0 (Text) should be restored and contain cloze text",
+                reloadedNote.fields[0],
+                equalTo("{{c1::Delhi}} is the capital of {{c2::India}}"),
+            )
+        }
 }
